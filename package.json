@@ -1,6 +1,6 @@
 {
   "name": "tizenbrew-max-mod",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "HBO Max for TizenBrew: skips ad breaks, playback speed, auto-skip intros and recaps, clock, dimming and an on-screen diagnostics panel.",
   "packageType": "mods",
   "appName": "HBO Max",
@@ -10,7 +10,13 @@
     "ChannelUp",
     "ChannelDown",
     "ColorF1Green",
-    "ColorF3Blue"
+    "ColorF3Blue",
+    "MediaPlayPause",
+    "MediaPlay",
+    "MediaPause",
+    "MediaRewind",
+    "MediaFastForward",
+    "MediaStop"
   ],
   "author": "Boredphilosopher96",
   "license": "MIT",
