@@ -1,4 +1,4 @@
-/* tizenbrew-max-mod 1.0.1 - MIT. Plain ES2017, no build step.
+/* tizenbrew-max-mod 1.0.2 - MIT. Plain ES2017, no build step.
  *
  * TizenBrew evaluates this file in every frame, very early (document.body may be null) and possibly more than once.
  * How it works: the Max TV app is a webpack/rspack bundle whose classes are all built by one tiny helper
@@ -14,9 +14,9 @@
   if (!/(^|\.)(max|hbomax)\.com$/.test(location.hostname)) return;
   if (window.__maxMod) return;
 
-  const VERSION = '1.0.1';
+  const VERSION = '1.0.2';
   const CHUNKS = 'webpackChunk_wbd_fuse_ctv_apps_max';
-  const T0 = Date.now(), HISTORY0 = history.length;
+  const T0 = Date.now();
   const mod = { version: VERSION };
   Object.defineProperty(window, '__maxMod', { value: mod });
 
@@ -24,7 +24,7 @@
   const state = {
     hooks: { chunks: 'waiting', remote: 'waiting', adBreaks: 'waiting', adState: 'waiting', player: 'waiting', pauseAds: 'waiting' },
     shims: [], drm: {}, mediaError: '', playerError: '', jsError: '', loadError: '', adsSkipped: 0, segmentsSkipped: 0,
-    fallbackUsed: 0, booted: false, rateNote: '', keyMap: '', videoSeen: false, codecs: {}, encrypted: false, lastSkip: null
+    fallbackUsed: 0, booted: false, rateNote: '', keyMap: '', videoSeen: false, codecs: {}, encrypted: false, lastSkip: null, lastAdSkip: null, decodeErrors: 0, delayed: 0, retried: 0
   };
   mod.state = state;
 
@@ -34,7 +34,7 @@
     return s.replace(/[?#][^\s)"']*/g, '')
       .replace(/[^\s@"'<>=:,;(]+@[^\s@"'<>,;)]+\.\w+/g, '..')
       .replace(/\b(bearer|basic)\s+[^\s"',;)]+/gi, '$1 ..')
-      .replace(/([\w-]*(?:token|auth|authorization|password|passwd|secret|session|e-?mail|user(?:name|id)?|api-?key|signature|jwt|cookie)["']?\s*[:=]\s*["']?)(?!(?:bearer|basic) )[^\s"',;&)}]+/gi, '$1..')
+      .replace(/([\w-]*(?:token|auth|authorization|password|passwd|secret|session|e-?mail|user[-_]?(?:name|id)?|api-?key|signature|jwt|cookie)["']?\s*[:=]\s*["']?)(?!(?:bearer|basic) )[^\s"',;&)}]+/gi, '$1..')
       .replace(/[A-Za-z0-9_-]{24,}/g, m => (/^[A-Z_]+$/.test(m) ? m : '..')) // keep names such as DEMUXER_ERROR_COULD_NOT_OPEN
       .replace(/\d{9,}/g, '..').slice(0, max || 150);
   }
@@ -129,7 +129,7 @@
   }
   function resetSession(s) {
     endAd(s);
-    s.live = false; s.streamMs = 0; s.contentMs = 0; s.pods = []; s.marks = []; s.done = {}; s.tries = {}; s.hops = {}; s.expect = null; s.typed = false; s.hint = false;
+    s.live = false; s.streamMs = 0; s.contentMs = 0; s.pods = []; s.marks = []; s.done = {}; s.tries = {}; s.hops = {}; s.expect = null; s.jump = null; s.seg = null; s.land = null; s.typed = false; s.hint = false;
   }
   function videoOf(s) {
     try { return (s && s.adapter && s.adapter.getVideoElement()) || null; } catch (e) { return null; }
@@ -140,23 +140,83 @@
 
   // ---- ads
   // A skip counts only when progress events show the playhead got past the break faster than playing it would have.
+  function newSkip(kind, from, to) { return state.lastSkip = { kind: kind, at: Date.now(), from: from, to: to, result: 'waiting' }; }
+  // Time the video could have been playing since x.at: loading and paused time is taken off, so a slow skip still counts as one.
+  function clocked(s, x) {
+    const idle = setInterval(guard('clock', () => {
+      const v = videoOf(s);
+      if ((s.expect !== x && s.seg !== x) || Date.now() - x.at > 60000) { clearInterval(idle); return; }
+      if (!ready(s) || (v && v.paused)) x.idle += 250;
+    }), 250);
+    return x;
+  }
+  function playable(s, x) { const v = videoOf(s); return Math.max(0, Date.now() - x.at - x.idle) * ((v && v.playbackRate) || 1) * 1.2; }
   function expectSkip(s, pod) {
     if (s.expect && s.expect.pod.end <= pod.start + 100) checkSkip(s, pod.start); // back-to-back breaks: being here proves the last one is behind us
-    if (!s.expect || s.expect.pod.end !== pod.end) s.expect = { pod: pod, from: s.streamMs, at: Date.now() };
-    state.lastSkip = { kind: 'ad', at: Date.now(), from: s.streamMs, to: pod.end, result: 'waiting' };
+    const rec = state.lastAdSkip = newSkip('ad', s.streamMs, pod.end);
+    if (s.expect && s.expect.pod.end === pod.end) s.expect.rec = rec;
+    else s.expect = clocked(s, { pod: pod, from: s.streamMs, at: Date.now(), idle: 0, rec: rec });
+    return rec;
   }
   function checkSkip(s, streamMs) {
     const x = s.expect;
     if (!x) return;
-    const v = videoOf(s), played = (Date.now() - x.at) * ((v && v.playbackRate) || 1) * 1.2;
+    const played = playable(s, x);
     if (streamMs >= x.pod.end - 100) {
       s.expect = null;
       const jumped = streamMs - x.from > played && streamMs < x.pod.end + played + 5000;
-      if (state.lastSkip && state.lastSkip.result === 'waiting') state.lastSkip.result = jumped ? 'ok' : 'played through';
+      if (x.rec.result === 'waiting') x.rec.result = jumped ? 'ok' : 'played through';
+      x.rec.landed = Date.now();
       if (!jumped) return;
       state.adsSkipped++;
       if (cfg.toasts) toast('Ad break skipped');
-    } else if (Date.now() - x.at > 15000) { s.expect = null; if (state.lastSkip) state.lastSkip.result = 'did not move'; }
+    } else if (Date.now() - x.at - x.idle > 15000) { s.expect = null; x.rec.result = 'did not move'; }
+  }
+  // Never jump while the player is still loading or seeking: a skip fired at that moment can leave a player loading for good.
+  function ready(s) { const v = videoOf(s); return !v || (v.readyState >= 3 && !v.seeking); }
+  // Nor straight after another jump: the player needs a moment of real playback to finish the first one.
+  function settled(s) {
+    if (!ready(s)) return false;
+    const v = videoOf(s), l = s.land;
+    if (!l || !v) return true;
+    if (Date.now() - l.at > 60000) { s.land = null; return true; }
+    if (l.pos === undefined || v.currentTime < l.pos) { // the clock starts at the first sight of the landing place
+      if (Math.abs(v.currentTime - l.from) < 0.5 && Date.now() - l.at < 1000) return false; // the jump has not happened yet
+      l.pos = v.currentTime;
+      return false;
+    }
+    if (v.currentTime - l.pos < 0.6) return false;
+    s.land = null;
+    return true;
+  }
+  // Every jump is watched until playback is healthy again. If it is still loading after 12 s (the player's own stall handling
+  // starts at 5 s), ask for the same position once more, half a second later. Once only.
+  function jumped(s, rec, again) {
+    const v = videoOf(s);
+    s.jump = { at: Date.now(), from: v ? v.currentTime : NaN, again: again, retried: false, rec: rec };
+    if (v) s.land = { at: Date.now(), from: v.currentTime };
+  }
+  function checkJump(s) {
+    const j = s && s.jump, v = videoOf(s);
+    if (!j || !v) return;
+    const at = v.currentTime, secs = (Date.now() - j.at) / 1000;
+    if (v.ended || (v.paused && ready(s))) { s.jump = null; return; } // finished, or paused by the viewer
+    // Still where it was, or playing on from there: the player has not carried out the jump yet.
+    if (at > j.from - 0.3 && at < j.from + secs * v.playbackRate + 0.5) {
+      if (secs < 12) return;
+      if (ready(s)) { s.jump = null; return; } // ignored, not stuck: the ad and intro code deal with that
+    } else if (j.pos === undefined) { j.pos = at; return; } // first sight of the landing place
+    else if (Math.abs(at - j.pos) > 0.4) { // playing on, or the viewer went elsewhere
+      s.jump = null;
+      if (j.retried) j.rec.result += ', recovered';
+      return;
+    }
+    if (secs < 12) return;
+    if (j.retried) { s.jump = null; j.rec.result = 'stuck loading'; return; }
+    j.retried = true; j.at = Date.now(); j.pos = undefined; j.from = NaN;
+    state.retried++;
+    j.rec.result = 'stuck, retried';
+    j.again();
   }
   function beginAd(s, pod) { // pod = {start,end} in stream ms, or null when the app does not say (live)
     if (s.ad && pod && s.ad.pod && s.ad.pod.start === pod.start) return;
@@ -175,18 +235,31 @@
     s.ad = null;
     stopFallback(s);
   }
+  function reseek(s, ms) {
+    const v = videoOf(s), to = v && v.duration * 1000 < ms + 1500 ? ms : ms + 500;
+    if (s.adapter && typeof s.adapter._seekInternal === 'function') s.adapter._seekInternal(to, to);
+  }
   function handleAd(s) {
     if (!s.ad || !cfg.skipAds) return;
     const pod = s.ad.pod, now = Date.now();
     const canSeek = cfg.skipMethod === 'jump' && !s.live && pod && pod.end > pod.start && s.adapter && typeof s.adapter._seekInternal === 'function';
+    if (canSeek && !settled(s)) { // look again shortly; progress events may not come while it loads
+      if (!s.waiting) {
+        s.waiting = true;
+        if (!s.ad.delayed) { s.ad.delayed = true; state.delayed++; }
+        setTimeout(guard('wait', () => { s.waiting = false; if (s.ad && s.ad.pod === pod) handleAd(s); }), 250);
+      }
+      return;
+    }
     if (canSeek && now >= s.ad.nextTry) {
       const t = s.tries[pod.start] || (s.tries[pod.start] = { n: 0, end: pod.end }); // forgotten once the break is behind us
       const hops = s.hops[pod.start] = (s.hops[pod.start] || []).filter(at => now - at < 6000); // stops a tug-of-war with the player
       if (t.n < 2 && hops.length < 3) {
         t.n++; hops.push(now);
         s.ad.nextTry = now + 3000;
-        expectSkip(s, pod);
+        const rec = expectSkip(s, pod);
         // Same internal call the app's timeline manager uses for its own programmatic seeks.
+        jumped(s, rec, () => reseek(s, pod.end));
         s.adapter._seekInternal(pod.end, pod.end);
         return;
       }
@@ -230,12 +303,13 @@
     f.video.muted = f.wish;
     applyRate(s, true);
   }
-  // On some TVs a jump from ad to programme breaks the audio decoder. Seen once right after a skip, change method for good: never retry in a loop.
+  // On some TVs a jump from ad to programme breaks the sound decoder. Only an error within 5 s of landing counts, and the
+  // method changes for good at the second such skip: one error can have other causes.
   function noteError(text) {
-    const k = state.lastSkip;
-    if (!k || k.failed || Date.now() - k.at > 20000 || !/decode/i.test(text)) return;
+    const k = state.lastAdSkip;
+    if (!k || k.failed || !/decode/i.test(text) || Date.now() - (k.landed || k.at) > (k.landed ? 5000 : 15000)) return;
     k.failed = true; k.result += ', then decode error';
-    if (k.kind !== 'ad' || cfg.skipMethod !== 'jump') return;
+    if (++state.decodeErrors < 2 || cfg.skipMethod !== 'jump') return;
     setCfg('skipMethod', 'fast');
     toast(saveNote('This TV cannot jump past ads. They will now fast-forward, muted'));
   }
@@ -260,18 +334,39 @@
     }
     return marks;
   }
+  // Like ads, an intro counts as skipped only once the playhead is seen past it. A request the player ignores is repeated once.
+  function askMark(s, m) {
+    jumped(s, s.seg.rec, () => s.adapter && s.adapter.seek(m.end + 500));
+    s.seg.asked = Date.now();
+    s.adapter.seek(m.end); // what the app's own "Skip Intro" button calls (content ms)
+  }
+  function checkSeg(s) {
+    const x = s.seg, m = x.mark, ms = s.contentMs, played = playable(s, x);
+    if (ms >= m.end - 1000) {
+      s.seg = null;
+      const jumped = ms - x.from > played && ms < m.end + played + 5000;
+      x.rec.result = jumped ? (x.rec.result === 'waiting' ? 'ok' : x.rec.result) : ms > m.end + played + 5000 ? 'viewer moved' : 'played through';
+      if (!jumped) return;
+      state.segmentsSkipped++;
+      if (cfg.toasts) toast(m.name + ' skipped');
+    } else if (ms < m.start - 1000) { s.seg = null; x.rec.result = 'viewer moved'; } else if (!x.again && !s.ad && settled(s) && Date.now() - x.asked > 3000) {
+      x.again = true;
+      askMark(s, m);
+    } else if (Date.now() - x.at - x.idle > 15000) { s.seg = null; x.rec.result = 'did not move'; }
+  }
   function checkMarks(s) {
+    if (s.seg) return checkSeg(s);
     if (s.ad || s.live || !s.adapter) return;
     const v = videoOf(s);
-    if (!v || v.paused || v.seeking) return;
+    if (!v || v.paused) return;
     for (let i = 0; i < s.marks.length; i++) {
       const m = s.marks[i];
       if (s.done[i] || cfg[m.cfg] !== 'auto' || s.contentMs < m.start || s.contentMs > m.end - 1500) continue;
+      if (!settled(s)) return; // the next progress event looks again
       s.done[i] = true; // once per playback, so rewinding into an intro lets you watch it
-      state.lastSkip = { kind: m.name.toLowerCase(), at: Date.now(), from: s.contentMs, to: m.end, result: 'asked' };
-      s.adapter.seek(m.end); // what the app's own "Skip Intro" button calls (content ms)
-      state.segmentsSkipped++;
-      if (cfg.toasts) toast(m.name + ' skipped');
+      const rec = newSkip(m.name.toLowerCase(), s.contentMs, m.end);
+      s.seg = clocked(s, { mark: m, from: s.contentMs, at: Date.now(), idle: 0, rec: rec });
+      askMark(s, m);
       return;
     }
   }
@@ -373,12 +468,18 @@
   function leaveApp() { // back to the page that opened the app (TizenBrew), however many screens deep we are
     if (Date.now() - leaving < 5000) return; // two presses must not go back twice
     leaving = Date.now();
-    let steps = history.length - HISTORY0 + 1;
-    try { steps = window.navigation.currentEntry.index + 1; } catch (e) { /* older TVs: counted instead */ }
-    history.go(-steps);
+    const nav = window.navigation && window.navigation.currentEntry;
+    if (nav) history.go(-nav.index - 1);
+    else { // older TVs: one step at a time. Screens inside the app answer with popstate; leaving the app does not.
+      let left = history.length;
+      const back = e => { if (e) e.stopImmediatePropagation(); if (left-- > 0 && Date.now() - leaving < 2000) history.go(-1); else window.removeEventListener('popstate', back, true); };
+      window.addEventListener('popstate', back, true);
+      back();
+    }
     setTimeout(() => { window.close(); toast('Press the Home button to leave'); }, 2000); // only seen if neither worked
   }
 
+  let entering = false; // true while the player decides what to do with the break it just reached
   const TARGETS = [
     { // The app's own remote-control map for Samsung TVs.
       hook: 'remote', marker: 'safeRegisterTizenKeys', statics: true, keys: ['getKeyMapAsync', 'safeRegisterTizenKeys'],
@@ -397,6 +498,7 @@
     { // "Yes" on the exit dialog: the app only knows tizen.application.
       hook: null, marker: 'launchExternalApp', statics: true, keys: ['exit', 'requiresCloseDialog', 'launchExternalApp'],
       patch(c) {
+        if (c.exit.maxmod) return;
         wrap(c, 'exit', orig => function () {
           let native = false;
           try { native = typeof window.tizen.application.getCurrentApplication().exit === 'function'; } catch (e) { /* not available */ }
@@ -404,6 +506,7 @@
           setTimeout(leaveApp, 3000); // still here: the TV refused
           return orig.apply(this, arguments);
         });
+        c.exit.maxmod = true;
       }
     },
     { // The player's record of which ad breaks were already watched. The player itself jumps over watched breaks and allows
@@ -411,21 +514,26 @@
       hook: 'adBreaks', marker: 'isAdBreakOrSlotViewed', keys: ['isAdBreakOrSlotViewed', 'markAdBreakAsViewed', 'markAdBreakSlotAsForgiven'],
       patch(p) {
         wrap(p, 'isAdBreakOrSlotViewed', orig => function (brk) {
+          // While a break is being entered and the player is not ready, let it start; handleAd() then skips it once it has loaded.
+          if (entering && current && !settled(current)) return orig.apply(this, arguments);
           try { if (cfg.skipAds && cfg.skipMethod === 'jump' && brk && brk.parent && brk.parent.isManifestTypeDynamic === false) return true; } catch (e) { /* fall through */ }
           return orig.apply(this, arguments);
         });
       }
     },
-    { // The class that turns "already watched" into a seek: used only to count and announce skips.
+    { // The class that turns "already watched" into a seek: tells us when a break is being entered, and what was skipped.
       hook: null, marker: 'isAdBreakOrSlotViewed', keys: ['onActiveRangeEntered', '_handleChapterOrPromoRangeEnded', '_mediateSeekForStaticManifest'],
       patch(p) {
         const note = (args, r) => {
           const s = current, to = r && r.destination && r.destination.valueMs;
           if (!s || !(to > 0) || r.reason !== 'SKIP_VIEWED_AD_BREAK' || r === args[1] || !cfg.skipAds) return;
-          expectSkip(s, s.pods.filter(p => p.start < to && to >= p.end - 100 && to < p.end + 1500).pop() || { start: s.streamMs, end: to });
+          const rec = expectSkip(s, s.pods.filter(p => p.start < to && to >= p.end - 100 && to < p.end + 1500).pop() || { start: s.streamMs, end: to });
+          jumped(s, rec, () => reseek(s, to));
         };
-        after(p, 'onActiveRangeEntered', note);
-        after(p, '_handleChapterOrPromoRangeEnded', note);
+        ['onActiveRangeEntered', '_handleChapterOrPromoRangeEnded'].forEach(n => {
+          after(p, n, note);
+          wrap(p, n, orig => function () { entering = true; try { return orig.apply(this, arguments); } finally { entering = false; } });
+        });
       }
     },
     { // Player event bus: the app's own ad, timeline and progress events.
@@ -535,6 +643,23 @@
       if (found.length) modules[id] = wrapFactory(f, found);
     });
   });
+  // Loaded after the app read its key map and built its platform class: at the first key press, add the remote's keys and the exit fix directly.
+  let platform = [];
+  const fixLate = guard('late', function () {
+    const P = !state.keyMap && window.lng && window.lng.Application && window.lng.Application.prototype, orig = P && P._receiveKeydown;
+    if (typeof orig !== 'function') return;
+    state.keyMap = 'added late';
+    P._receiveKeydown = function () { // the first key press: by now the app is complete
+      P._receiveKeydown = orig;
+      guard('late', app => {
+        const map = app.__keymap;
+        if (map && !map[10009]) { Object.assign(map, REMOTE); delete map[8]; }
+        const t = TARGETS.filter(x => x.marker === 'launchExternalApp')[0];
+        platform.forEach(get => { const m = get(); Object.keys(m).forEach(k => { const c = m[k]; if (typeof c === 'function' && t.keys.every(n => typeof c[n] === 'function')) t.patch(c); }); });
+      })(this);
+      return orig.apply(this, arguments);
+    };
+  });
   guard('chunks', function () {
     const list = window[CHUNKS] = window[CHUNKS] || [];
     let push = list.push; // already the runtime's push if we are late
@@ -551,7 +676,10 @@
     // Modules that never pass through push: those in the runtime's own file (the Samsung platform code), or registered before us.
     // The runtime installs its push just before it starts the app, so this runs before any of them has executed.
     let scannedAll = false;
-    const scanAll = () => { if (!scannedAll) { scannedAll = true; hooked([['maxmod'], {}, req => scanModules(req.m)]); } };
+    const scanAll = () => { if (!scannedAll) { scannedAll = true; hooked([['maxmod'], {}, req => {
+      if (late) platform = Object.keys(req.m).filter(id => fnText.call(req.m[id]).indexOf('launchExternalApp') >= 0).map(id => () => req(id));
+      scanModules(req.m);
+    }]); } };
     Object.defineProperty(list, 'push', { configurable: true, get: () => hooked, set: v => { push = v; scanAll(); } });
     if (late) scanAll();
   })();
@@ -597,8 +725,8 @@
     + '#mm-menu h1{font-size:3.4vh;margin:0 0 .4vh;font-weight:700}#mm-menu .sub{color:#b9b0d6;font-size:2.1vh;margin-bottom:1.6vh}'
     + '#mm-menu .row{display:flex;justify-content:space-between;padding:1.05vh 1.6vh;border-radius:1vh}#mm-menu .row.sel{background:#7c4dff}'
     + '#mm-menu .val{color:#d9ceff;margin-left:3vh;text-align:right}#mm-menu .sel .val{color:#fff}#mm-menu .hint{color:#b9b0d6;font-size:2.1vh;margin-top:1.4vh;min-height:5.7vh}'
-    + '#mm-diag{left:4vh;top:4vh;width:96vh;padding:2.4vh 3vh;background:#000000F0;border:.2vh solid #888;border-radius:1.6vh;font-size:2.7vh}'
-    + '#mm-diag b{display:inline-block;width:23vh;color:#9fd0ff;font-weight:400;vertical-align:top}#mm-diag span{display:inline-block;width:65vh;word-wrap:break-word}#mm-diag .bad{color:#ff9d8a}#mm-diag .good{color:#9df0a8}'
+    + '#mm-diag{left:4vh;top:4vh;width:124vh;max-height:94vh;overflow:hidden;padding:2vh 3vh;background:#000000F0;border:.2vh solid #888;border-radius:1.6vh;font-size:2.35vh}'
+    + '#mm-diag b{display:inline-block;width:20vh;color:#9fd0ff;font-weight:400;vertical-align:top}#mm-diag span{display:inline-block;width:97vh;word-wrap:break-word}#mm-diag .bad{color:#ff9d8a}#mm-diag .good{color:#9df0a8}'
     + '#mm-toast{left:50%;bottom:12vh;transform:translateX(-50%);padding:1.6vh 3.4vh;background:#14101fF0;border-radius:4vh;font-size:3vh;white-space:nowrap}'
     + '#mm-clock{right:4vh;top:3vh;font-size:3.2vh;text-shadow:0 0 .8vh #000}#mm-stats{left:3vh;bottom:3vh;padding:1.2vh 2vh;background:#000000B0;border-radius:1vh;font-size:2.2vh;white-space:pre}';
   const ui = {};
@@ -643,16 +771,16 @@
       ['Hooks found', ok.join(', ') || 'none', ok.length ? 'good' : ''],
       ['Hooks missing', bad.join(', ') || 'none', bad.length ? 'bad' : 'good'],
       ['Hooks waiting', wait.length ? wait.join(', ') + ' (load with first video)' : 'none'],
-      ['Remote keys', state.keyMap === 'app' ? "app's own map" : state.keyMap === 'added' ? 'added by mod' : window.tizen ? 'not read yet' : 'translated by mod'],
+      ['Remote keys', state.keyMap === 'app' ? "app's own map" : /^added/.test(state.keyMap) ? 'added by mod' : window.tizen ? 'not read yet' : 'translated by mod'],
       ['Shims / API', (sh.join(', ') || 'none') + ' / ' + api],
       ['DRM', 'PlayReady ' + (d.PlayReady || '?') + ', PlayReady recommendation ' + (d.PlayReadyRec || '?') + ', Widevine ' + (d.Widevine || '?')],
       ['Video', video],
       ['Formats', 'audio ' + (state.codecs.audio || '?') + ', video ' + (state.codecs.video || '?') + ', ' + (state.encrypted || (v && v.mediaKeys) ? 'encrypted' : 'not encrypted')],
       ['Last skip', k ? k.kind + ' ' + (k.from / 1000).toFixed(1) + ' to ' + (k.to / 1000).toFixed(1) + ' s, ' + Math.round((Date.now() - k.at) / 1000) + ' s ago: ' + k.result : 'none', k && k.failed ? 'bad' : ''],
-      ['Media error', state.mediaError || 'none', state.mediaError ? 'bad' : ''],
-      ['Player error', state.playerError || 'none', state.playerError ? 'bad' : ''],
-      ['JS error', state.jsError || 'none', state.jsError ? 'bad' : ''],
-      ['Skipped', 'ads ' + state.adsSkipped + ', intros etc. ' + state.segmentsSkipped + ', ads muted ' + state.fallbackUsed + ' (method: ' + cfg.skipMethod + ')'],
+      ['Media error', (state.mediaError || 'none').slice(0, 120), state.mediaError ? 'bad' : ''],
+      ['Player error', (state.playerError || 'none').slice(0, 120), state.playerError ? 'bad' : ''],
+      ['JS error', (state.jsError || 'none').slice(0, 120), state.jsError ? 'bad' : ''],
+      ['Skipped', 'ads ' + state.adsSkipped + ', intros etc. ' + state.segmentsSkipped + ', ads muted ' + state.fallbackUsed + ' (method: ' + cfg.skipMethod + '), delayed ' + state.delayed + ', retried ' + state.retried],
       ['Speed', cfg.speed + 'x' + (state.rateNote ? ' - ' + state.rateNote : ''), state.rateNote ? 'bad' : '']
     ];
   }
@@ -663,7 +791,7 @@
     if (state.hooks.chunks !== 'ok') return 'app scripts did not run';
     return 'scripts ran but no screen appeared';
   }
-  // Player code is always loaded by the time a video has played, so a hook still waiting then has been lost.
+  // Player code is always loaded by the time a video has played (the start-up splash aside), so a hook still waiting then has been lost.
   function hooksNow() {
     const h = Object.assign({}, state.hooks);
     if (h.chunks !== 'ok' && document.readyState === 'complete') h.chunks = 'missing';
@@ -757,6 +885,7 @@
   }
   const safeKey = guard('key', onKey);
   let lastKey = Date.now();
+  let sawKeyup = false; // some remotes send no keyup; then only presses closer together than a finger can manage are a held key
   const held = {}; // keys that are down: { own: we handled it, at: last keydown, as: code it was translated to }
   const ours = new WeakSet(); // events we made ourselves
   function stop(e) { e.preventDefault(); e.stopImmediatePropagation(); }
@@ -780,7 +909,7 @@
     if (ours.has(e)) return;
     const code = e.keyCode || e.which, was = held[code], now = lastKey = Date.now();
     let own;
-    if (e.repeat || (was && now - was.at < 700)) { // held down: only arrows repeat, and the app never sees the rest of a press that was ours
+    if (e.repeat || (was && now - was.at < (sawKeyup ? 700 : 200))) { // held down: only arrows repeat, and the app never sees the rest of a press that was ours
       own = !!was && was.own;
       if (own && page && code >= KEY.LEFT && code <= KEY.DOWN) safeKey(code);
     } else own = !!safeKey(code);
@@ -790,6 +919,7 @@
   window.addEventListener('keyup', guard('keyup', e => {
     if (ours.has(e)) return;
     const code = e.keyCode || e.which, h = held[code];
+    sawKeyup = true;
     delete held[code];
     if (h && h.own) stop(e); else translate(e, h);
   }), true);
@@ -807,11 +937,13 @@
     } else if (ui.clock && ui.clock.className) show('clock', false);
   });
   const tick = guard('tick', function () {
-    if (!state.videoSeen) state.videoSeen = Array.prototype.some.call(document.querySelectorAll('video'), x => x.currentTime > 0 && !x.paused);
+    if (!state.videoSeen) state.videoSeen = Array.prototype.some.call(document.querySelectorAll('video'), x => x.currentTime > 0 && !x.paused && x.id !== 'splash-video' && !(x.closest && x.closest('#splash-video-container')));
     if (!state.booted && booted()) { state.booted = true; if (diagAuto) setDiag(false); }
     if (!state.booted && !diagOpen && !state.warned && Date.now() - T0 > 20000) { state.warned = true; setDiag(true, true); }
     if (diagOpen) drawDiag();
     const v = videoOf(current);
+    checkJump(current);
+    fixLate();
     drawClock();
     if (page) ui.menu.querySelector('.sub').textContent = PAGES[page].sub();
     if (v && v.paused && !v.ended && v.readyState > 1) pausedSince = pausedSince || Date.now(); else pausedSince = 0;

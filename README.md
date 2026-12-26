@@ -20,7 +20,7 @@ back, and "Yes" on the exit dialog returns to TizenBrew.
 - **Ads**: skips ad breaks in movies and episodes. If a break cannot be skipped, it is muted and played at 2x while the app
   itself reports an ad, then sound and speed are restored. Live channels are only muted. Can hide ads on the pause screen.
 - **Skip method**: *Jump* goes straight past a break. *Fast-forward muted* plays it muted at 2x and never jumps, for TVs whose
-  sound decoder fails when playback jumps from an ad to the programme. After such an error the mod changes to it by itself.
+  sound decoder fails when playback jumps from an ad to the programme. After two such errors the mod changes to it by itself.
 - **Speed**: 0.5x to 2x, with a choice of step. Not used on live streams or videos under 3 minutes.
 - **Skip intro, recap, promo, credits**: automatic, or leave it to the app's own Skip button.
 - **Screen**: clock, dimming while paused, playback stats.
