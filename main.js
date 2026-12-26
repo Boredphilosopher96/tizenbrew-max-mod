@@ -1,6 +1,8 @@
-/* tizenbrew-max-mod 1.0.2 - MIT. Plain ES2017, no build step.
+/* tizenbrew-max-mod 1.0.3 - MIT. No build step, so keep to what Chrome 47 (Tizen 3.0) can read: no destructuring,
+ * default parameters, async functions, optional chaining or 8-digit colours.
  *
- * TizenBrew evaluates this file in every frame, very early (document.body may be null) and possibly more than once.
+ * TizenBrew evaluates this file in every frame and possibly more than once: very early (document.body may be null), or only
+ * after the app has started, when it had to download the file first.
  * How it works: the Max TV app is a webpack/rspack bundle whose classes are all built by one tiny helper
  * (createClass(ctor, protoMembers, staticMembers)). The player lives in lazily loaded chunks, so we watch chunks arrive and,
  * only for the modules that contain the methods we need, hand the module a createClass that lets us wrap those methods.
@@ -14,7 +16,7 @@
   if (!/(^|\.)(max|hbomax)\.com$/.test(location.hostname)) return;
   if (window.__maxMod) return;
 
-  const VERSION = '1.0.2';
+  const VERSION = '1.0.3';
   const CHUNKS = 'webpackChunk_wbd_fuse_ctv_apps_max';
   const T0 = Date.now();
   const mod = { version: VERSION };
@@ -643,20 +645,24 @@
       if (found.length) modules[id] = wrapFactory(f, found);
     });
   });
-  // Loaded after the app read its key map and built its platform class: at the first key press, add the remote's keys and the exit fix directly.
-  let platform = [];
+  // TizenBrew downloads this file while the page is already starting, so the app has often read its key map and built its
+  // platform class before we run. Then repair the running app itself, which its renderer knows as stage.application.
+  // Until that has really happened, state.keyMap stays empty and translate() turns the remote's keys into ones the app knows.
+  let platform = [], lateTried = false;
   const fixLate = guard('late', function () {
-    const P = !state.keyMap && window.lng && window.lng.Application && window.lng.Application.prototype, orig = P && P._receiveKeydown;
+    const P = !state.keyMap && !lateTried && window.lng && window.lng.Stage && window.lng.Stage.prototype, orig = P && P.updateFrame;
     if (typeof orig !== 'function') return;
-    state.keyMap = 'added late';
-    P._receiveKeydown = function () { // the first key press: by now the app is complete
-      P._receiveKeydown = orig;
-      guard('late', app => {
-        const map = app.__keymap;
-        if (map && !map[10009]) { Object.assign(map, REMOTE); delete map[8]; }
-        const t = TARGETS.filter(x => x.marker === 'launchExternalApp')[0];
-        platform.forEach(get => { const m = get(); Object.keys(m).forEach(k => { const c = m[k]; if (typeof c === 'function' && t.keys.every(n => typeof c[n] === 'function')) t.patch(c); }); });
-      })(this);
+    lateTried = true;
+    P.updateFrame = function () {
+      const app = this.application, map = app && (app._keyMap || app.__keymap); // Max's own application class, or the renderer's
+      if (map) {
+        P.updateFrame = orig;
+        guard('late', () => {
+          if (!map[10009]) { Object.assign(map, REMOTE); delete map[8]; state.keyMap = 'added late'; }
+          const t = TARGETS.filter(x => x.marker === 'launchExternalApp')[0];
+          platform.forEach(get => { const m = get(); Object.keys(m).forEach(k => { const c = m[k]; if (typeof c === 'function' && t.keys.every(n => typeof c[n] === 'function')) t.patch(c); }); });
+        })();
+      }
       return orig.apply(this, arguments);
     };
   });
@@ -696,7 +702,8 @@
 
   guard('codecs', function () { // note which formats the app feeds to the decoder; calls pass through untouched
     const note = type => { const m = /^(audio|video)\/(\w+).*codecs="?([^";]+)/.exec(String(type)); if (m) state.codecs[m[1]] = m[3]; };
-    [[window.MediaSource, 'addSourceBuffer'], [window.SourceBuffer, 'changeType']].forEach(([C, name]) => {
+    [[window.MediaSource, 'addSourceBuffer'], [window.SourceBuffer, 'changeType']].forEach(pair => {
+      const C = pair[0], name = pair[1];
       const orig = C && C.prototype[name];
       if (orig) C.prototype[name] = function (type) { const r = orig.apply(this, arguments); try { note(type); } catch (e) { /* only a note */ } return r; };
     });
@@ -706,7 +713,8 @@
     if (state.drmStarted) return;
     state.drmStarted = true;
     const conf = [{ initDataTypes: ['cenc'], videoCapabilities: [{ contentType: 'video/mp4; codecs="avc1.640028"' }], audioCapabilities: [{ contentType: 'audio/mp4; codecs="mp4a.40.2"' }] }];
-    [['PlayReady', 'com.microsoft.playready'], ['PlayReadyRec', 'com.microsoft.playready.recommendation'], ['Widevine', 'com.widevine.alpha']].forEach(([name, id]) => {
+    [['PlayReady', 'com.microsoft.playready'], ['PlayReadyRec', 'com.microsoft.playready.recommendation'], ['Widevine', 'com.widevine.alpha']].forEach(pair => {
+      const name = pair[0], id = pair[1];
       if (!navigator.requestMediaKeySystemAccess) { state.drm[name] = 'no EME'; return; }
       state.drm[name] = '...';
       navigator.requestMediaKeySystemAccess(id, conf).then(() => { state.drm[name] = 'yes'; }, e => { state.drm[name] = 'no (' + clean(e.name || e) + ')'; });
@@ -721,18 +729,18 @@
   const CSS = '#mm-root{position:fixed;left:0;top:0;width:100%;height:100%;z-index:2147483647;pointer-events:none;font:2.6vh/1.35 sans-serif;color:#fff}'
     + '#mm-root>div{position:absolute;box-sizing:border-box;display:none}#mm-root>div.on{display:block}'
     + '#mm-dim{left:0;top:0;width:100%;height:100%;background:#000}'
-    + '#mm-menu{right:4vh;top:6vh;width:72vh;max-height:88vh;padding:3vh;background:#14101fF5;border:.2vh solid #5b4a8a;border-radius:2vh}'
+    + '#mm-menu{right:4vh;top:6vh;width:72vh;max-height:88vh;padding:3vh;background:rgba(20,16,31,.96);border:.2vh solid #5b4a8a;border-radius:2vh}'
     + '#mm-menu h1{font-size:3.4vh;margin:0 0 .4vh;font-weight:700}#mm-menu .sub{color:#b9b0d6;font-size:2.1vh;margin-bottom:1.6vh}'
     + '#mm-menu .row{display:flex;justify-content:space-between;padding:1.05vh 1.6vh;border-radius:1vh}#mm-menu .row.sel{background:#7c4dff}'
     + '#mm-menu .val{color:#d9ceff;margin-left:3vh;text-align:right}#mm-menu .sel .val{color:#fff}#mm-menu .hint{color:#b9b0d6;font-size:2.1vh;margin-top:1.4vh;min-height:5.7vh}'
-    + '#mm-diag{left:4vh;top:4vh;width:124vh;max-height:94vh;overflow:hidden;padding:2vh 3vh;background:#000000F0;border:.2vh solid #888;border-radius:1.6vh;font-size:2.35vh}'
+    + '#mm-diag{left:4vh;top:4vh;width:124vh;max-height:94vh;overflow:hidden;padding:2vh 3vh;background:rgba(0,0,0,.94);border:.2vh solid #888;border-radius:1.6vh;font-size:2.35vh}'
     + '#mm-diag b{display:inline-block;width:20vh;color:#9fd0ff;font-weight:400;vertical-align:top}#mm-diag span{display:inline-block;width:97vh;word-wrap:break-word}#mm-diag .bad{color:#ff9d8a}#mm-diag .good{color:#9df0a8}'
-    + '#mm-toast{left:50%;bottom:12vh;transform:translateX(-50%);padding:1.6vh 3.4vh;background:#14101fF0;border-radius:4vh;font-size:3vh;white-space:nowrap}'
-    + '#mm-clock{right:4vh;top:3vh;font-size:3.2vh;text-shadow:0 0 .8vh #000}#mm-stats{left:3vh;bottom:3vh;padding:1.2vh 2vh;background:#000000B0;border-radius:1vh;font-size:2.2vh;white-space:pre}';
+    + '#mm-toast{left:50%;bottom:12vh;transform:translateX(-50%);padding:1.6vh 3.4vh;background:rgba(20,16,31,.94);border-radius:4vh;font-size:3vh;white-space:nowrap}'
+    + '#mm-clock{right:4vh;top:3vh;font-size:3.2vh;text-shadow:0 0 .8vh #000}#mm-stats{left:3vh;bottom:3vh;padding:1.2vh 2vh;background:rgba(0,0,0,.69);border-radius:1vh;font-size:2.2vh;white-space:pre}';
   const ui = {};
   function el(tag, cls, text) { const e = document.createElement(tag); if (cls) e.className = cls; if (text !== undefined) e.textContent = text; return e; }
   function ensureUi() {
-    if (ui.root && ui.root.isConnected) return true;
+    if (ui.root && document.contains(ui.root)) return true;
     if (!document.body) return false;
     if (!ui.root) {
       ui.root = el('div'); ui.root.id = 'mm-root';
@@ -801,7 +809,7 @@
   const drawDiag = guard('diag', function () {
     if (!diagOpen || !ensureUi()) return;
     ui.diag.textContent = '';
-    diagLines().forEach(([k, v, cls]) => { const r = el('div'); r.appendChild(el('b', '', k)); r.appendChild(el('span', cls || '', v)); ui.diag.appendChild(r); });
+    diagLines().forEach(l => { const r = el('div'); r.appendChild(el('b', '', l[0])); r.appendChild(el('span', l[2] || '', l[1])); ui.diag.appendChild(r); });
     ui.diag.appendChild(el('div', '', 'Close: ChannelDown or Blue'));
   });
   function setDiag(on, auto) { diagOpen = on; diagAuto = !!auto; if (on) probeDrm(); show('diag', on); drawDiag(); }

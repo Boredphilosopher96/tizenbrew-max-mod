@@ -34,7 +34,12 @@ playback alone and the menu says it is not connected. It does not touch DRM, sig
 
 ## Status
 
-Tested in desktop Chrome with the real app's start-up, and with the app's real player code playing a local file.
-Signed-in, DRM-protected playback on a TV has not been tested.
+Tested signed in on one TV, a 2025 Samsung with Tizen 10: opening ads and one mid-film break were skipped on one film, with picture
+and sound fine. Speed, the menu, Pause, Rewind, Fast-forward and Back worked
+when the module was loaded early. In 1.0.2 Back stopped working when TizenBrew loaded the module late; 1.0.3 fixes that, tested
+on a computer with HBO Max's own key handling, not yet on a TV. Skipping intros has not been tested on a TV.
 
-MIT license.
+TizenBrew supports Tizen 3.0 (2017) and newer. The module avoids anything those older browsers cannot read and checks for TV
+features before using them, but it has not been tried on any other version. HBO Max's app may itself not run on older TVs.
+
+Not affiliated with HBO Max, Warner Bros. Discovery or Samsung. MIT license.
